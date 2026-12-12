@@ -18,8 +18,14 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # ⚠️ 必须显式给 packages：setup-android 的默认值是 `tools platform-tools`，
+      # 而 Google 已把废弃的 `tools` 包下架，sdkmanager 会直接报 "Failed to find package 'tools'"
+      # 退出 1（2026-12-12 CI 就是这么红的：Only Set up Android SDK 这一步失败，一行代码都没编）。
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
 
       - name: Accept SDK licenses
         run: yes | sdkmanager --licenses
