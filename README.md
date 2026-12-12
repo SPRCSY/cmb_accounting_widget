@@ -97,16 +97,47 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 | 文件 | 职责 |
 | --- | --- |
-| `CmbNotificationListener` | 只认 `cmb.pb`，解析后分流：支出累加 / 退款扣减 / 收入进待决台账；重连时扫当前通知栏补漏 |
-| `CmbNotificationParser` | 文案解析：退款(退款/退货/退费/冲账) → 收入(收入/转入/到账…) → 支出(扣款/支出/消费)；金额存 Long 分 |
+| `CmbNotificationListener` | 只认 `cmb.pb`，解析后分流：支出累加 / 退款扣减 / 收入进待决台账；**掉线自愈 + 重扫通知栏补漏**（连上时 / 被调用时 / 查询失败时重绑并补扫） |
+| `CmbNotificationParser` | 文案解析：内部划转(朝朝宝/基金/信用卡自扣…)忽略 → 退款(退款/退货/退费/冲账) → 支出(扣款/支出/快捷支付) → 收入(收入/转入/到账…) → 取现(取款/支取/取现) → 兜底(消费/转账)；金额兼容「人民币X」「X人民币」「X元」三种写法，存 Long 分 |
 | `SpendStore` | 持久化：**只追加**的明细台账与收入台账，「本月」按时间戳过滤；双写备份（公共目录 + 私有）；CSV 导出；`restoreFromJson` 合并式恢复；去重集合 |
 | `PublicBackup` | 读写自建目录 `/storage/emulated/0/当月消费/`（需 MANAGE_EXTERNAL_STORAGE；无权限时回退 MediaStore 写 Download/） |
-| `SpendWidgetProvider` | 桌面小组件渲染与刷新 |
+| `SpendWidgetProvider` | 桌面小组件渲染与刷新；周期更新时顺带拉起保活并补扫 |
 | `MainActivity` | 主页面：大数 + 明细表格 + 合计 |
-| `AdvancedActivity` | 高级 / 保活 / 调试 |
+| `AdvancedActivity` | 高级 / 保活 / 调试；含「立刻补扫通知栏」 |
 | `PendingIncomeActivity` | 待决收入逐笔定性 |
 | `Rules` | 排除关键词 |
-| `KeepAliveService` / `AutoStartReceiver` | 前台保活与事件唤醒 |
+| `KeepAliveService` | 前台保活；内置 60 秒巡检（掉线即重绑 + 补扫），并动态注册亮屏/解锁接收器 |
+| `WatchdogJobService` | `setPersisted(true)` 的周期任务，**重启后由系统自行重排**，不依赖厂商自启动白名单 |
+| `AutoStartReceiver` | 开机 / 覆盖安装后拉起保活并补扫 |
+
+### 掉线为什么会被漏账，以及怎么补（2026-09-19）
+
+实测发现：系统可能把本监听器从 NMS 摘掉，却**不杀进程、不解绑 ServiceRecord、也不回调 `onListenerDisconnected`**——App 自己不知道自己已经聋了。于是补救分两层：
+
+- **发现掉线**：主进程内每 60 秒巡检一次（`KeepAliveService`）；`getActiveNotifications()` 返回 null/抛异常即判定已被摘除并 `requestRebind`。
+- **补回漏账**：监听器连上时、亮屏/解锁时（动态注册的接收器，清单式收不到 `SCREEN_ON`/`USER_PRESENT`）、开 App、小组件周期刷新、JobScheduler 唤醒时，都会重扫通知栏。
+  ⚠️ **通知一旦被划掉就永远补不回来**，所以补扫越早越好。
+- 补回的账以通知投递时间（`postTime`）入账，因而落在它真正发生的月份；跨月补扫另有「时间戳+金额+类型+原文」比对兜底。
+
+**关于「进程被杀后自动恢复」的实测结论（2026-09-19）**：**没有任何后台机制能把死掉的进程拉起来**。曾依赖的 `WatchdogJobService` 持久化任务，实测在进程死亡期间到点也不执行（被 ColorOS 后台启动策略挡住），要等用户点开 App 让进程活过来，它才被顺带跑一次。**手动点开 App 是当前唯一可靠的恢复方式**（这也是使用者选定的方案）。
+
+为让这一步顺手，主界面的「授权监听」按钮**兼作重连入口**：在线时显示「监听正常」并置灰；一旦掉线则变成「⚠️ 重连监听」，点一下立刻重挂（走 `requestUnbind` + `requestRebind` 配对，单独的 `requestRebind` 是空操作，见源码注释）。
+
+> ⚠️ `am force-stop` / 设置里的「强行停止」会把包置为 stopped 状态，此后**所有广播与周期任务都不投递**（包括开机广播），同样只能手动打开一次。
+
+
+### 掉线时「看得见」（2026-09-19）
+
+「服务在、监听不在」是最坑人的状态：常驻保活通知还亮着，看起来一切正常，其实已经不再记账。因此**常驻通知与桌面小组件都由真实的监听器连接状态驱动**，不是由「服务是否存活」驱动：
+
+| 位置 | 正常 | 监听已中断 |
+| --- | --- | --- |
+| 常驻通知 | 当月消费：监听中 | ⚠️ 当月消费：监听已中断（消费可能漏记！） |
+| 桌面小组件 | 本月消费（白字） | ⚠️ 监听中断 · 可能漏记（金额变红） |
+
+状态在监听器连上/断开时立即翻转，另有 60 秒巡检兜底。
+
+> ⚠️ 注意 `am force-stop` / 设置里的「强行停止」会把包置为 stopped 状态，此后**所有广播与周期任务都不投递**（包括开机广播），App 完全静止、无法自愈——必须手动打开一次 App 才能恢复。
 
 布局：`activity_main`（表格）、`activity_advanced`、`activity_pending`、`pending_card`、`table_row`、`widget_layout`。
 

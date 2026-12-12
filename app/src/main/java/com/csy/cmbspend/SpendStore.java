@@ -75,6 +75,11 @@ public final class SpendStore {
         return new SimpleDateFormat("yyyy-MM", Locale.US).format(new Date(timestampMs));
     }
 
+    /** 该时间戳是否落在当前月（补扫老通知时用来判断这笔是不是「以前月份的账」）。 */
+    public static boolean isInCurrentMonth(long timestampMs) {
+        return currentMonthKey().equals(monthKeyOf(timestampMs));
+    }
+
     // ------------------------------------------------------------------
     // 明细账（只追加）
     // ------------------------------------------------------------------
@@ -371,6 +376,21 @@ public final class SpendStore {
             it.remove();
         }
         p.edit().putString(KEY_DUP_MONTH, now).putStringSet(KEY_PROCESSED, processed).apply();
+        return false;
+    }
+
+    /** 台账里是否已有「时间戳 + 金额 + 类型 + 原文」完全相同的明细。
+     *  去重集合按月清空，跨月补扫老通知会失去去重保护，用这条兜底避免重复入账。
+     *  按通知投递时间（毫秒）比对：同一笔通知补扫时时间戳不变，不同笔不会撞。 */
+    public static boolean hasIdenticalItem(Context ctx, long timestampMs, long cents,
+                                          String kind, String detail) {
+        String d = detail == null ? "" : detail;
+        for (Item it : getAllItems(ctx)) {
+            if (it.timeMs == timestampMs && it.cents == Math.abs(cents)
+                    && it.kind.equals(kind) && it.detail.equals(d)) {
+                return true;
+            }
+        }
         return false;
     }
 

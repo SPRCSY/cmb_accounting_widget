@@ -39,6 +39,8 @@ public class MainActivity extends Activity {
     private LinearLayout headerRow;
     private LinearLayout bodyCol;
     private LinearLayout totalRow;
+    /** 「授权监听」按钮兼作「重连」入口：掉线时文案变成醒目的重连提示（见 render） */
+    private Button grantBtn;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -51,8 +53,11 @@ public class MainActivity extends Activity {
         bodyCol = findViewById(R.id.table_body);
         totalRow = findViewById(R.id.table_total);
 
-        findViewById(R.id.grant_btn).setOnClickListener(v -> onGrantClicked());
-        findViewById(R.id.refresh_btn).setOnClickListener(v -> render());
+        grantBtn = findViewById(R.id.grant_btn);
+        grantBtn.setOnClickListener(v -> onGrantClicked());
+        // 「刷新」= 重扫通知栏补漏 + 重绘。掉线期间漏掉的账只有趁通知还在通知栏里才补得回来，
+        // 所以这个按钮不只是重画界面，而是真的去捞漏账。
+        findViewById(R.id.refresh_btn).setOnClickListener(v -> onRefreshClicked());
         findViewById(R.id.rules_btn).setOnClickListener(v -> showRulesDialog());
         findViewById(R.id.advanced_btn).setOnClickListener(v ->
                 startActivity(new Intent(this, AdvancedActivity.class)));
@@ -60,6 +65,9 @@ public class MainActivity extends Activity {
         Button pendingBtn = findViewById(R.id.pending_btn);
         pendingBtn.setOnClickListener(v ->
                 startActivity(new Intent(this, PendingIncomeActivity.class)));
+
+        // 每次开 App 都确保「重启后由系统自动唤醒」的周期任务已排入（幂等）
+        WatchdogJobService.schedule(this);
 
         applyWindowInsets();
     }
@@ -84,14 +92,20 @@ public class MainActivity extends Activity {
         super.onResume();
         // 每次进 App 都确保保活服务在跑（幂等，已在运行则无副作用）
         KeepAliveService.ensureRunning(this);
+        // 回到 App 时先补扫通知栏：监听器掉线期间漏掉的账，只有通知还在时才捞得回来
+        CmbNotificationListener.rescanNow(this);
         render();
-        // 每次回到页面都请求重新绑定，确保监听服务在线
-        if (isListenerEnabled()) {
-            NotificationListenerService.requestRebind(
-                    new ComponentName(this, CmbNotificationListener.class));
+        // 掉线才强绑（在线时不该打扰）。原先无条件 requestRebind，实测对「binding died」是空操作，
+        // 真正的恢复靠 unbind+rebind 配对，见 CmbNotificationListener.forceRebind 的说明。
+        if (isListenerEnabled() && !CmbNotificationListener.isConnected()) {
+            CmbNotificationListener.forceRebind();
         }
         // 服务启动是异步的，延迟刷新一次状态显示
         totalView.postDelayed(this::render, 800);
+        // 页面可见期间定时重绘：掉线可能发生在用户正看着屏幕的时候（系统静默摘除、无回调），
+        // 只在进页面时渲染一次会让界面一直显示过期的「在线」——那正是最误导人的。
+        totalView.removeCallbacks(statusTick);
+        totalView.post(statusTick);
         // Android 13+ 请求通知权限（App 自己的测试通知需要）
         if (Build.VERSION.SDK_INT >= 33 &&
                 ContextCompat.checkSelfPermission(this, "android.permission.POST_NOTIFICATIONS")
@@ -99,6 +113,21 @@ public class MainActivity extends Activity {
             ActivityCompat.requestPermissions(this,
                     new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_POST_NOTIFICATIONS);
         }
+    }
+
+    /** 页面可见期间的状态轮询（每 3 秒）。onPause 时停掉，避免后台空转。 */
+    private final Runnable statusTick = new Runnable() {
+        @Override
+        public void run() {
+            renderStatus();
+            totalView.postDelayed(this, 3000);
+        }
+    };
+
+    @Override
+    protected void onPause() {
+        totalView.removeCallbacks(statusTick);
+        super.onPause();
     }
 
     @Override
@@ -111,29 +140,60 @@ public class MainActivity extends Activity {
 
     private void onGrantClicked() {
         if (isListenerEnabled()) {
-            NotificationListenerService.requestRebind(
-                    new ComponentName(this, CmbNotificationListener.class));
-            Toast.makeText(this, "已授权，正在重新连接监听…", Toast.LENGTH_SHORT).show();
+            // 已授权 → 这个按钮就是「重连监听」：走 unbind+rebind 强制系统重新挂上
+            CmbNotificationListener.forceRebind();
+            Toast.makeText(this, "正在重新挂载通知监听…", Toast.LENGTH_SHORT).show();
+            render();
+            // 重连是异步的，稍后回读真实状态（成功则按钮变回「监听正常」）
+            totalView.postDelayed(this::render, 1200);
+            totalView.postDelayed(this::render, 3000);
         } else {
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
         }
     }
 
+    /** 刷新：重扫通知栏补漏账，再重绘（服务刚重绑时重扫可能还没就绪，延迟再试一次）。 */
+    private void onRefreshClicked() {
+        int added = CmbNotificationListener.rescanNow(this);
+        render();
+        if (added > 0) {
+            Toast.makeText(this, "补入 " + added + " 笔漏掉的动账", Toast.LENGTH_SHORT).show();
+        } else if (added < 0) {
+            Toast.makeText(this, "监听器不在线，正在重新连接…", Toast.LENGTH_SHORT).show();
+            totalView.postDelayed(this::render, 1500);
+        }
+    }
+
     private void render() {
+        renderStatus();
+        renderTable();
+    }
+
+    /** 只刷新顶部大数 + 状态行 + 按钮（轻量，供 3 秒轮询用）。
+     *  表格不在这里重建，否则会把用户正在看的滚动位置冲掉。 */
+    private void renderStatus() {
         long cents = SpendStore.getCurrentMonthCents(this);
-        String status = isListenerEnabled() ? "已授权" : "未授权";
+        boolean enabled = isListenerEnabled();
+        boolean online = CmbNotificationListener.isConnected();
         String keep = isKeepAliveRunning() ? "运行中" : "未开启";
         int ruleCount = Rules.getExcludeWords(this).size();
         int pending = SpendStore.getPendingIncomeCount(this);
         totalView.setText("本月消费 " + SpendWidgetProvider.formatYuan(cents));
 
+        // 状态行：掉线必须一眼看出来（服务活着不代表监听活着）
         StringBuilder sub = new StringBuilder();
-        sub.append("通知监听：").append(status).append("　保活：").append(keep);
+        sub.append("通知监听：").append(enabled ? "已授权" : "未授权")
+                .append("（").append(online ? "在线" : "掉线").append("）")
+                .append("　保活：").append(keep);
+        if (enabled && !online) sub.append("\n⚠️ 监听已断开，点下面「重连监听」立刻挂上");
         if (ruleCount > 0) sub.append("\n排除规则：").append(ruleCount).append(" 个关键词");
         if (pending > 0) sub.append("\n待决收入：").append(pending).append(" 笔待你定性");
         subView.setText(sub.toString());
+        subView.setTextColor((enabled && !online) ? 0xFFD32F2F : 0xFF666666);
 
-        renderTable();
+        // 按钮兼作手动重连入口：掉线时把文案换掉，避免用户找不到地方点。
+        // 注意**永远保持可点**——状态探测本身可能滞后，把按钮置灰会让人在最需要重连时点不动。
+        grantBtn.setText(!enabled ? "授权监听" : (online ? "监听正常" : "⚠️ 重连监听"));
     }
 
     /** 渲染明细表格：表头 + 逐行 + 合计页脚；时间/金额列宽按内容智能配置。 */

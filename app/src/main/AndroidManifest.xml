@@ -78,13 +78,22 @@
                 android:value="keep_notification_listener_alive_for_widget_updates" />
         </service>
 
-        <!-- 事件唤醒保活：屏幕点亮/用户解锁时拉起保活服务（解决夜间被杀后无法自动恢复） -->
+        <!-- 系统级周期巡检：setPersisted(true) 让系统在重启后自行重新调度，
+             不依赖厂商「自启动」白名单（见 WatchdogJobService 注释） -->
+        <service
+            android:name=".WatchdogJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- 开机/更新后自启动：拉起保活服务并补扫通知栏。
+             注意：SCREEN_ON / USER_PRESENT 不在隐式广播豁免清单内，清单式接收器收不到
+             （2026-09-19 实测，设备日志有 skipped by policy 记录），故只注册这两个动作。 -->
         <receiver
             android:name=".AutoStartReceiver"
             android:exported="true">
             <intent-filter>
-                <action android:name="android.intent.action.SCREEN_ON" />
-                <action android:name="android.intent.action.USER_PRESENT" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
     </application>

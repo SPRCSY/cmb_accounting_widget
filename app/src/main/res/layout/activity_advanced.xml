@@ -35,6 +35,12 @@
             android:text="开启常驻保活（前台服务）" />
 
         <Button
+            android:id="@+id/rescan_btn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="立刻补扫通知栏（找回漏掉的动账）" />
+
+        <Button
             android:id="@+id/battery_btn"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

@@ -29,10 +29,21 @@ public class AdvancedActivity extends Activity {
             Toast.makeText(this, "常驻保活已开启（下拉通知栏可见）", Toast.LENGTH_SHORT).show();
         });
 
-        Button batteryBtn = findViewById(R.id.battery_btn);
-        batteryBtn.setOnClickListener(v -> openBatteryOptimization());
+        Button rescanBtn = findViewById(R.id.rescan_btn);
+        rescanBtn.setOnClickListener(v -> {
+            int added = CmbNotificationListener.rescanNow(this);
+            render();
+            if (added > 0) {
+                Toast.makeText(this, "补入 " + added + " 笔漏掉的动账", Toast.LENGTH_LONG).show();
+            } else if (added < 0) {
+                Toast.makeText(this, "监听器不在线，已请求重新连接；稍等几秒再点一次", Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(this, "通知栏里没有新的招行动账（被划掉的通知无法找回）", Toast.LENGTH_LONG).show();
+            }
+        });
 
-        Button autoBtn = findViewById(R.id.autostart_btn);
+        Button batteryBtn = findViewById(R.id.battery_btn);
+        batteryBtn.setOnClickListener(v -> openBatteryOptimization());        Button autoBtn = findViewById(R.id.autostart_btn);
         autoBtn.setOnClickListener(v -> openAutoStart());
 
         Button exportBtn = findViewById(R.id.export_btn);
@@ -114,7 +125,9 @@ public class AdvancedActivity extends Activity {
         int rules = Rules.getExcludeWords(this).size();
         boolean keep = KeepAliveService.isRunning();
         statusView.setText("本月消费：" + SpendWidgetProvider.formatYuan(cents)
+                + "\n监听器：" + (CmbNotificationListener.isConnected() ? "在线" : "掉线（会自动重连）")
                 + "\n保活服务：" + (keep ? "运行中" : "未开启")
+                + "\n重启自动唤醒：" + (WatchdogJobService.isScheduled(this) ? "已排入" : "未排入（开一次 App 即可）")
                 + "\n排除规则：" + rules + " 个关键词"
                 + "\n待决收入：" + pending + " 笔"
                 + "\n文件访问权限：" + (PublicBackup.hasAllFilesAccess() ? "已授予（可自动恢复）" : "未授予")
