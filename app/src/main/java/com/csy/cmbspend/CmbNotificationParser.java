@@ -24,6 +24,10 @@ public final class CmbNotificationParser {
     /** 金额格式 2（信用卡消费/退款）：消费1.79人民币 / 金额1,234.56人民币（数字在"人民币"前） */
     private static final Pattern AMOUNT_BEFORE =
             Pattern.compile("([0-9][0-9,]*(?:\\.[0-9]{1,2})?)\\s*人民币");
+    /** 金额格式 3（2026-12-12 实测的短格式）：在支付宝快捷支付42.89元 —— 只有「元」、没有「人民币」。
+     *  必须放在最后兜底：前面两种能匹配时优先用它们，避免同一句里先撞上别的「元」。 */
+    private static final Pattern AMOUNT_YUAN =
+            Pattern.compile("([0-9][0-9,]*(?:\\.[0-9]{1,2})?)\\s*元");
 
     /** 退款类字样：出现即视为退款（从累计中扣减）。「退费」为常见变体。 */
     private static final String[] REFUND_MARKERS = {"退款", "退货", "退费", "冲账", "冲正"};
@@ -36,11 +40,15 @@ public final class CmbNotificationParser {
      *  用户口径 2026-09-12：宁可高估花销、不低估）。 */
     private static final String[] WITHDRAW_MARKERS =
             {"取款", "支取", "取现", "ATM取款", "现金支取"};
-    /** 出账动词：招行**支出**通知一定会带「扣款」或「支出」（**入账**通知则带"入账/存入"）。
+    /** 出账动词：招行**支出**通知一定带「扣款」/「支出」/「快捷支付」（**入账**通知则带"入账/存入"）。
      *  必须在"收入词"之前判定——否则商户名里的字会劫持方向，例如
      *  「【财付通-微信支付-群收款】发生快捷支付扣款」会因"收款"被误判成收入。
-     *  （凭毫不知情地把转账记成收入，是 2026-09-14 实测发现的问题。） */
-    private static final String[] OUTFLOW_MARKERS = {"扣款", "支出"};
+     *  （凭毫不知情地把转账记成收入，是 2026-09-14 实测发现的问题。）
+     *  「快捷支付」是 2026-12-12 补的第三种出账词：招行当天推来
+     *  「您账户5558于12月12日11:30在支付宝快捷支付42.89元」——既无「扣款/支出」，
+     *  也无【商户】和「人民币」，旧规则整条判为无关，那笔 ¥42.89 就这么漏掉了。
+     *  退款词在前，故「快捷支付退款」仍判退款。 */
+    private static final String[] OUTFLOW_MARKERS = {"扣款", "支出", "快捷支付"};
     /** 计入类字样：兜底。出现在"收入词"之后，故不会抢走带"入账"的进账。 */
     private static final String[] SPEND_MARKERS = {"消费", "转账"};
 
@@ -84,11 +92,15 @@ public final class CmbNotificationParser {
         }
     }
 
-    /** 提取商户名（方括号【】内），如「财付通-微信支付-扫码付款」。无则返回空串。 */
+    /** 提取商户名：优先方括号【】内（如「财付通-微信支付-扫码付款」）；
+     *  短格式「在支付宝快捷支付42.89元」没有方括号，取「在…快捷支付」中间的渠道名。
+     *  都没有则返回空串。 */
     public static String extractMerchant(String text) {
         if (text == null) return "";
         Matcher m = Pattern.compile("【(.+?)】").matcher(text);
-        return m.find() ? m.group(1) : "";
+        if (m.find()) return m.group(1);
+        Matcher m2 = Pattern.compile("在(.+?)快捷支付").matcher(text);
+        return m2.find() ? m2.group(1) : "";
     }
 
     /** 未来收紧规则入口：命中可疑商户（如转账类「扫二维码付款」）返回 true。当前恒为 false。 */
@@ -163,12 +175,15 @@ public final class CmbNotificationParser {
         return new Result(amt > 0 ? Result.TYPE_SPEND : Result.TYPE_NONE, amt);
     }
 
-    /** 提取金额（分）：先试「人民币X」格式，再试「X人民币」格式；无金额返回 0。 */
+    /** 提取金额（分）：先试「人民币X」，再试「X人民币」，最后「X元」；无金额返回 0。 */
     public static long extractAmount(String t) {
         Matcher m = AMOUNT_AFTER.matcher(t);
         if (!m.find()) {
             m = AMOUNT_BEFORE.matcher(t);
-            if (!m.find()) return 0L;
+            if (!m.find()) {
+                m = AMOUNT_YUAN.matcher(t);
+                if (!m.find()) return 0L;
+            }
         }
         try {
             // 去除千分位逗号后再解析，避免 "1,234.56" 被当成 "1"
